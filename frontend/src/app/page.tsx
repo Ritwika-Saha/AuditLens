@@ -16,6 +16,7 @@ import {
   Download,
   Camera,
   RotateCcw,
+  KeyRound,
 } from "lucide-react";
 import type {
   AgentRole,
@@ -79,6 +80,8 @@ function scoreColor(score: number | null) {
 
 export default function AuditLensDashboard() {
   const [url, setUrl] = useState("https://example.com");
+  const [geminiApiKey, setGeminiApiKey] = useState("");
+  const [showKeyInput, setShowKeyInput] = useState(false);
   const [running, setRunning] = useState(false);
   const [done, setDone] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -131,10 +134,17 @@ export default function AuditLensDashboard() {
     setRunning(true);
 
     try {
+      const payload: { url: string; gemini_api_key?: string } = {
+        url: auditUrl,
+      };
+      if (geminiApiKey.trim()) {
+        payload.gemini_api_key = geminiApiKey.trim();
+      }
+
       const res = await fetch(`${API_BASE}/api/audit`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: auditUrl }),
+        body: JSON.stringify(payload),
       });
 
       if (!res.ok) {
@@ -338,20 +348,53 @@ export default function AuditLensDashboard() {
             </button>
           </form>
 
-          <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-zinc-500">
-            <span>Try:</span>
-            {EXAMPLE_URLS.map((example) => (
-              <button
-                key={example}
-                type="button"
-                disabled={running}
-                onClick={() => startAudit(example)}
-                className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 hover:border-zinc-700 text-zinc-300 transition cursor-pointer"
-              >
-                {example.replace("https://", "")}
-              </button>
-            ))}
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-500">
+            <div className="flex flex-wrap items-center gap-2">
+              <span>Try:</span>
+              {EXAMPLE_URLS.map((example) => (
+                <button
+                  key={example}
+                  type="button"
+                  disabled={running}
+                  onClick={() => startAudit(example)}
+                  className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 hover:border-zinc-700 text-zinc-300 transition cursor-pointer"
+                >
+                  {example.replace("https://", "")}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowKeyInput((v) => !v)}
+              className="inline-flex items-center gap-1.5 text-zinc-400 hover:text-zinc-200 transition cursor-pointer"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              {geminiApiKey.trim()
+                ? "Custom Gemini Key Added"
+                : "Use Custom Gemini API Key"}
+            </button>
           </div>
+
+          {showKeyInput && (
+            <div className="mt-3 flex flex-col sm:flex-row sm:items-center gap-2">
+              <input
+                type="password"
+                value={geminiApiKey}
+                onChange={(e) => setGeminiApiKey(e.target.value)}
+                placeholder="Optional: AIza... (sent only for this audit, never stored)"
+                className="flex-1 h-9 px-3 rounded-lg bg-zinc-950 border border-zinc-800 text-xs focus:outline-none focus:border-emerald-500/60 transition"
+              />
+              {geminiApiKey && (
+                <button
+                  type="button"
+                  onClick={() => setGeminiApiKey("")}
+                  className="h-9 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs text-zinc-400 transition cursor-pointer"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+          )}
 
           {error && (
             <div className="mt-4 flex items-center justify-between gap-3 text-xs text-red-400 bg-red-500/10 border border-red-500/20 rounded-xl px-3.5 py-2.5">
