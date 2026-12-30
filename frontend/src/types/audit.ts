@@ -27,6 +27,8 @@ export interface IssueEvent {
 
 export interface DoneEvent {
   type: "done";
+  status?: "completed" | "failed";
+  error?: string | null;
   security_score: number;
   a11y_score: number;
   screenshot_url?: string;

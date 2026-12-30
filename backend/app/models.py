@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import ipaddress
+import re
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -54,9 +57,11 @@ class IssueEvent(BaseModel):
 
 
 class DoneEvent(BaseModel):
-    """Final event emitted when an audit completes."""
+    """Final event emitted when an audit completes or fails."""
 
     type: Literal["done"] = "done"
+    status: Literal["completed", "failed"] = "completed"
+    error: str | None = None
     security_score: int = Field(ge=0, le=100)
     a11y_score: int = Field(ge=0, le=100)
     screenshot_url: str | None = None
@@ -116,6 +121,33 @@ class CrawlResult(BaseModel):
     errors: list[str] = Field(default_factory=list)
 
 
+_DOMAIN_LABEL_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$")
+_TLD_RE = re.compile(r"^(?:[a-zA-Z]{2,63}|xn--[a-zA-Z0-9-]{2,59})$")
+
+
+def _is_valid_hostname(hostname: str) -> bool:
+    """Validate that a hostname is localhost, an IP address, or a multi-label domain."""
+    if not hostname or len(hostname) > 253:
+        return False
+    host = hostname.rstrip(".")
+    if not host:
+        return False
+    if host.lower() == "localhost" or host.lower().endswith(".localhost"):
+        return True
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+
+    if "." not in host:
+        return False
+    labels = host.split(".")
+    if any(not _DOMAIN_LABEL_RE.match(label) for label in labels):
+        return False
+    return bool(_TLD_RE.match(labels[-1]))
+
+
 class AuditRequest(BaseModel):
     """Payload for starting a new URL audit."""
 
@@ -126,6 +158,22 @@ class AuditRequest(BaseModel):
         default=None,
         description="Optional GitHub repo in 'owner/repo' format to auto-open a fix PR.",
     )
+    gemini_api_key: str | None = Field(
+        default=None,
+        description="Optional per-request Gemini API key (transient, never persisted or returned).",
+    )
+    openai_api_key: str | None = Field(
+        default=None,
+        description="Optional per-request OpenAI API key (transient, never persisted or returned).",
+    )
+
+    @field_validator("gemini_api_key", "openai_api_key")
+    @classmethod
+    def clean_api_key(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
     @field_validator("url")
     @classmethod
@@ -133,8 +181,37 @@ class AuditRequest(BaseModel):
         cleaned = value.strip()
         if not cleaned:
             raise ValueError("URL is required")
-        if not cleaned.startswith(("http://", "https://")):
+        if any(ch.isspace() for ch in cleaned):
+            raise ValueError("URL must not contain whitespace")
+
+        if "://" in cleaned:
+            scheme = cleaned.split("://", 1)[0].lower()
+            if scheme not in ("http", "https"):
+                raise ValueError("URL scheme must be http or https")
+        else:
+            # Reject non-HTTP pseudo-schemes like javascript:, data:, mailto:, ftp:
+            # while still allowing host:port inputs such as localhost:3000 or example.com:8080.
+            if re.match(r"^[a-zA-Z][a-zA-Z0-9+-]*:(?!\d+(?:/|$))", cleaned):
+                raise ValueError("URL must use http:// or https://")
             cleaned = f"https://{cleaned}"
+
+        parsed = urlparse(cleaned)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError("Enter a valid http:// or https:// URL")
+
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError("URL contains an invalid port") from exc
+        if port is not None and not (1 <= port <= 65535):
+            raise ValueError("URL port must be between 1 and 65535")
+
+        hostname = parsed.hostname or ""
+        if not _is_valid_hostname(hostname):
+            raise ValueError(
+                "Enter a valid domain name (e.g. https://example.com) or localhost/IP address"
+            )
+
         return cleaned
 
 

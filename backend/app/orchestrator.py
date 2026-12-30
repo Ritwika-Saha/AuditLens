@@ -29,6 +29,23 @@ from app.models import (
 logger = logging.getLogger(__name__)
 
 
+def _format_crawl_error(raw_err: str) -> str:
+    """Turn raw Playwright navigation errors into clear, user-facing messages."""
+    text = (raw_err or "").strip()
+    if "ERR_NAME_NOT_RESOLVED" in text:
+        return "Could not resolve domain name (ERR_NAME_NOT_RESOLVED). Check that the URL is spelled correctly and reachable."
+    if "ERR_CONNECTION_REFUSED" in text:
+        return "Connection refused by target host (ERR_CONNECTION_REFUSED). Verify the server is running and accepting connections."
+    if "ERR_CONNECTION_TIMED_OUT" in text or "Timeout" in text:
+        return "Target URL timed out before loading. Check that the site is responsive and try again."
+    if "ERR_CERT_" in text or "ERR_SSL_" in text:
+        return "TLS/SSL certificate error while connecting to the target URL."
+    if "ERR_EMPTY_RESPONSE" in text or "ERR_CONNECTION_RESET" in text:
+        return "Target server closed or reset the connection unexpectedly."
+    first_line = text.splitlines()[0].strip() if text else ""
+    return first_line or "Target URL could not be loaded."
+
+
 @dataclass
 class AuditJob:
     job_id: str
@@ -121,8 +138,28 @@ class AuditOrchestrator:
         for q in list(job.subscribers):
             await q.put(None)
 
+    def _resolve_job_llm(self, request: AuditRequest) -> LLMClient | None:
+        if request.gemini_api_key:
+            job_settings = self.settings.model_copy(
+                update={
+                    "llm_provider": "gemini",
+                    "gemini_api_key": request.gemini_api_key,
+                }
+            )
+            return LLMClient(job_settings)
+        if request.openai_api_key:
+            job_settings = self.settings.model_copy(
+                update={
+                    "llm_provider": "openai",
+                    "openai_api_key": request.openai_api_key,
+                }
+            )
+            return LLMClient(job_settings)
+        return None
+
     async def _run_pipeline(self, job: AuditJob) -> None:
         job.status = "running"
+        job_llm = self._resolve_job_llm(job.request)
         try:
             crawl = await self.explorer.crawl(
                 job_id=job.job_id,
@@ -137,16 +174,19 @@ class AuditOrchestrator:
                 job.screenshot_url = f"{prefix}/api/audit/{job.job_id}/screenshot"
 
             if not crawl.pages or all(p.load_error for p in crawl.pages):
-                err_msg = crawl.errors[0] if crawl.errors else "Target URL could not be loaded."
+                raw_err = crawl.errors[0] if crawl.errors else "Target URL could not be loaded."
+                err_msg = _format_crawl_error(raw_err)
                 job.error = err_msg
                 job.status = "failed"
                 await self._emit_status(job, "explorer", f"Crawl failed: {err_msg}")
-                job.security_score = 0
-                job.a11y_score = 0
+                job.security_score = None
+                job.a11y_score = None
                 job.completed_at = utc_now_iso()
                 await self._publish(
                     job,
                     DoneEvent(
+                        status="failed",
+                        error=err_msg,
                         security_score=0,
                         a11y_score=0,
                         screenshot_url=job.screenshot_url,
@@ -155,13 +195,15 @@ class AuditOrchestrator:
                 return
 
             # Run Accessibility & Security agents concurrently
-            a11y_task = asyncio.create_task(
-                self.accessibility.analyze(
-                    crawl=crawl,
-                    include_vision=job.request.include_vision,
-                    emit_status=lambda msg: self._emit_status(job, "a11y", msg),
-                )
-            )
+            a11y_kwargs: dict[str, Any] = {
+                "crawl": crawl,
+                "include_vision": job.request.include_vision,
+                "emit_status": lambda msg: self._emit_status(job, "a11y", msg),
+            }
+            if job_llm is not None:
+                a11y_kwargs["llm"] = job_llm
+
+            a11y_task = asyncio.create_task(self.accessibility.analyze(**a11y_kwargs))
             sec_task = asyncio.create_task(
                 self.security.analyze(
                     crawl=crawl,
@@ -171,11 +213,15 @@ class AuditOrchestrator:
             a11y_findings, sec_findings = await asyncio.gather(a11y_task, sec_task)
             raw_findings = [*sec_findings, *a11y_findings]
 
-            issues, security_score, a11y_score = await self.fixer.process(
-                raw_findings=raw_findings,
-                target_url=job.request.url,
-                emit_status=lambda msg: self._emit_status(job, "fixer", msg),
-            )
+            fixer_kwargs: dict[str, Any] = {
+                "raw_findings": raw_findings,
+                "target_url": job.request.url,
+                "emit_status": lambda msg: self._emit_status(job, "fixer", msg),
+            }
+            if job_llm is not None:
+                fixer_kwargs["llm"] = job_llm
+
+            issues, security_score, a11y_score = await self.fixer.process(**fixer_kwargs)
 
             job.issues = issues
             job.security_score = security_score
@@ -233,19 +279,22 @@ class AuditOrchestrator:
             logger.exception("Audit pipeline crashed for %s", job.job_id)
             job.status = "failed"
             job.error = str(exc)
-            job.security_score = job.security_score or 0
-            job.a11y_score = job.a11y_score or 0
             job.completed_at = utc_now_iso()
             await self._emit_status(job, "fixer", f"Audit encountered an unexpected error: {exc}")
             await self._publish(
                 job,
                 DoneEvent(
-                    security_score=job.security_score,
-                    a11y_score=job.a11y_score,
+                    status="failed",
+                    error=f"Audit encountered an unexpected error: {exc}",
+                    security_score=job.security_score or 0,
+                    a11y_score=job.a11y_score or 0,
                     screenshot_url=job.screenshot_url,
                 ).model_dump(),
             )
         finally:
+            # Scrub transient per-request API keys from memory once the job finishes
+            job.request.gemini_api_key = None
+            job.request.openai_api_key = None
             await self._close_subscribers(job)
 
     async def stream_events(self, job_id: str) -> AsyncIterator[dict[str, Any]]:

@@ -39,7 +39,10 @@ class FixerAgent:
         raw_findings: list[RawFinding],
         target_url: str,
         emit_status: Callable[[str], Awaitable[None] | None] | None = None,
+        llm: LLMClient | None = None,
     ) -> tuple[list[AuditIssue], int, int]:
+        active_llm = llm or self.llm
+
         async def _notify(msg: str) -> None:
             if emit_status:
                 res = emit_status(msg)
@@ -77,11 +80,16 @@ class FixerAgent:
                 )
             )
 
-        if issues and self.llm.is_available:
+        if issues and active_llm.is_available:
             await _notify(
-                f"Generating tailored Before -> After code patches with {self.llm.provider}..."
+                f"Generating tailored Before -> After code patches with {active_llm.provider}..."
             )
-            issues = await self._enhance_with_llm(issues, target_url)
+            issues = await self._enhance_with_llm(issues, target_url, llm=active_llm)
+            llm_err = getattr(active_llm, "last_error", None)
+            if llm_err:
+                await _notify(
+                    f"LLM patch refinement skipped ({llm_err}); using deterministic patches."
+                )
             # Re-sort in case LLM refined severity rankings
             issues.sort(
                 key=lambda i: (
@@ -116,7 +124,9 @@ class FixerAgent:
         self,
         issues: list[AuditIssue],
         target_url: str,
+        llm: LLMClient | None = None,
     ) -> list[AuditIssue]:
+        active_llm = llm or self.llm
         # Enhance top 12 issues in a single compact LLM call to keep latency low
         batch = issues[:12]
         compact_payload = [
@@ -138,14 +148,15 @@ class FixerAgent:
             "Given raw findings from a live crawl, return JSON with key 'patches': a list of objects "
             "containing {'id', 'severity', 'description', 'before_code', 'after_code'}. "
             "Keep 'severity' as one of critical|high|medium|low. Make 'before_code' and 'after_code' concise, "
-            "accurate, and ready to copy-paste into modern web apps (Next.js / React / HTML / HTTP config)."
+            "accurate, and ready to copy-paste into modern web apps (Next.js / React / HTML / HTTP config). "
+            "Never return comment-only placeholders in 'after_code'; always provide an actual working code or header fix."
         )
         user_prompt = (
             f"Target URL: {target_url}\n"
             f"Findings JSON:\n{json.dumps(compact_payload, ensure_ascii=False)}"
         )
 
-        result = await self.llm.generate_json(
+        result = await active_llm.generate_json(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             temperature=0.15,

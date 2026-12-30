@@ -75,12 +75,21 @@ async def _run_axe_in_page(page: Page, axe_script: str | None) -> dict[str, Any]
         return None
 
 
-def _extract_same_origin_links(html: str, base_url: str, limit: int = 12) -> list[str]:
+def _origin_of(url: str) -> str:
+    parsed = urlparse(url)
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+
+def _extract_same_origin_links(
+    html: str,
+    base_url: str,
+    allowed_origin: str | None = None,
+    limit: int = 12,
+) -> list[str]:
     soup = BeautifulSoup(html, "html.parser")
-    base_parsed = urlparse(base_url)
-    base_origin = f"{base_parsed.scheme}://{base_parsed.netloc}"
+    target_origin = allowed_origin or _origin_of(base_url)
     found: list[str] = []
-    seen: set[str] = {base_url.rstrip("/")}
+    seen: set[str] = {base_url.split("#", 1)[0].rstrip("/")}
 
     for anchor in soup.find_all("a", href=True):
         raw_href = str(anchor.get("href", "")).strip()
@@ -90,7 +99,7 @@ def _extract_same_origin_links(html: str, base_url: str, limit: int = 12) -> lis
         parsed = urlparse(absolute)
         if parsed.scheme not in ("http", "https"):
             continue
-        if f"{parsed.scheme}://{parsed.netloc}" != base_origin:
+        if _origin_of(absolute) != target_origin:
             continue
         clean_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path or '/'}"
         if parsed.query:
@@ -138,6 +147,7 @@ class ExplorerAgent:
         visited: set[str] = set()
         queue: list[str] = [target_url]
         total_js = 0
+        allowed_origin: str | None = None
 
         async with async_playwright() as pw:
             browser = await pw.chromium.launch(
@@ -156,7 +166,7 @@ class ExplorerAgent:
             try:
                 while queue and len(crawled_pages) < page_limit:
                     current_url = queue.pop(0)
-                    norm_key = current_url.rstrip("/")
+                    norm_key = current_url.split("#", 1)[0].rstrip("/")
                     if norm_key in visited:
                         continue
                     visited.add(norm_key)
@@ -167,7 +177,15 @@ class ExplorerAgent:
                         url=current_url,
                         page_index=page_index,
                         job_dir=job_dir,
+                        allowed_origin=allowed_origin,
                     )
+                    if crawled_page is None:
+                        continue
+
+                    if allowed_origin is None and not crawled_page.load_error:
+                        allowed_origin = _origin_of(crawled_page.final_url)
+
+                    visited.add(crawled_page.final_url.split("#", 1)[0].rstrip("/"))
                     crawled_pages.append(crawled_page)
                     total_js += len(crawled_page.js_assets)
 
@@ -175,7 +193,7 @@ class ExplorerAgent:
                         errors.append(f"{current_url}: {crawled_page.load_error}")
                     else:
                         for link in crawled_page.links:
-                            if link.rstrip("/") not in visited and len(queue) < page_limit * 3:
+                            if link.split("#", 1)[0].rstrip("/") not in visited and len(queue) < page_limit * 3:
                                 queue.append(link)
 
                     if page_index == 1 and not crawled_page.load_error:
@@ -211,7 +229,8 @@ class ExplorerAgent:
         url: str,
         page_index: int,
         job_dir: Path,
-    ) -> CrawledPage:
+        allowed_origin: str | None = None,
+    ) -> CrawledPage | None:
         page: Page = await context.new_page()
         console_errors: list[str] = []
         intercepted_js: dict[str, str] = {}
@@ -266,9 +285,13 @@ class ExplorerAgent:
                     if "set-cookie" in headers:
                         set_cookie_headers = [headers["set-cookie"]]
 
+            final_url = page.url
+            if allowed_origin and _origin_of(final_url) != allowed_origin:
+                logger.info("Skipping off-origin redirect from %s to %s", url, final_url)
+                return None
+
             html = await page.content()
             title = await page.title()
-            final_url = page.url
             cookies = await context.cookies(final_url)
 
             screenshot_file = job_dir / f"page_{page_index}.png"
@@ -276,7 +299,11 @@ class ExplorerAgent:
 
             axe_results = await _run_axe_in_page(page, self._axe_script)
             js_assets = await self._collect_js_assets(html, final_url, intercepted_js)
-            links = _extract_same_origin_links(html, final_url)
+            links = _extract_same_origin_links(
+                html,
+                final_url,
+                allowed_origin=allowed_origin or _origin_of(final_url),
+            )
 
             return CrawledPage(
                 url=url,

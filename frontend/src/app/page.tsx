@@ -4,6 +4,7 @@ import { useState, useRef } from "react";
 import {
   ShieldCheck,
   Eye,
+  EyeOff,
   Globe,
   Wrench,
   Sparkles,
@@ -17,6 +18,9 @@ import {
   Camera,
   RotateCcw,
   KeyRound,
+  XCircle,
+  ChevronDown,
+  ChevronUp,
 } from "lucide-react";
 import type {
   AgentRole,
@@ -80,10 +84,13 @@ function scoreColor(score: number | null) {
 
 export default function AuditLensDashboard() {
   const [url, setUrl] = useState("https://example.com");
-  const [geminiApiKey, setGeminiApiKey] = useState("");
-  const [showKeyInput, setShowKeyInput] = useState(false);
+  const [llmProvider, setLlmProvider] = useState<"gemini" | "openai">("gemini");
+  const [customApiKey, setCustomApiKey] = useState("");
+  const [showKeyInput, setShowKeyInput] = useState(true);
+  const [revealKey, setRevealKey] = useState(false);
   const [running, setRunning] = useState(false);
   const [done, setDone] = useState(false);
+  const [failed, setFailed] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [activeAgents, setActiveAgents] = useState<Record<AgentRole, boolean>>({
@@ -106,6 +113,7 @@ export default function AuditLensDashboard() {
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const eventSourceRef = useRef<EventSource | null>(null);
+  const urlInputRef = useRef<HTMLInputElement | null>(null);
 
   const resetState = () => {
     eventSourceRef.current?.close();
@@ -116,6 +124,7 @@ export default function AuditLensDashboard() {
     setA11yScore(null);
     setScreenshotUrl(null);
     setDone(false);
+    setFailed(false);
     setError(null);
     setActiveAgents({
       explorer: false,
@@ -134,11 +143,20 @@ export default function AuditLensDashboard() {
     setRunning(true);
 
     try {
-      const payload: { url: string; gemini_api_key?: string } = {
+      const payload: {
+        url: string;
+        gemini_api_key?: string;
+        openai_api_key?: string;
+      } = {
         url: auditUrl,
       };
-      if (geminiApiKey.trim()) {
-        payload.gemini_api_key = geminiApiKey.trim();
+      const trimmedKey = customApiKey.trim();
+      if (trimmedKey) {
+        if (llmProvider === "gemini") {
+          payload.gemini_api_key = trimmedKey;
+        } else {
+          payload.openai_api_key = trimmedKey;
+        }
       }
 
       const res = await fetch(`${API_BASE}/api/audit`, {
@@ -148,7 +166,23 @@ export default function AuditLensDashboard() {
       });
 
       if (!res.ok) {
-        throw new Error(`Failed to start audit (${res.status})`);
+        let message = `Failed to start audit (${res.status})`;
+        try {
+          const errBody = (await res.json()) as {
+            detail?: string | Array<{ msg?: string }>;
+            error?: string;
+          };
+          if (typeof errBody.detail === "string") {
+            message = errBody.detail;
+          } else if (Array.isArray(errBody.detail) && errBody.detail[0]?.msg) {
+            message = errBody.detail[0].msg.replace(/^Value error,\s*/i, "");
+          } else if (errBody.error) {
+            message = errBody.error;
+          }
+        } catch {
+          // Keep default HTTP status error
+        }
+        throw new Error(message);
       }
 
       const data = (await res.json()) as {
@@ -189,10 +223,23 @@ export default function AuditLensDashboard() {
             });
             setSelectedIssue((prev) => prev ?? event.data);
           } else if (event.type === "done") {
-            setSecurityScore(event.security_score);
-            setA11yScore(event.a11y_score);
-            setScreenshotUrl(event.screenshot_url || null);
-            setDone(true);
+            if (event.status === "failed" || event.error) {
+              setSecurityScore(null);
+              setA11yScore(null);
+              setScreenshotUrl(null);
+              setFailed(true);
+              setDone(false);
+              setError(
+                event.error ||
+                  "The audit could not be completed. Verify the target URL and try again."
+              );
+            } else {
+              setSecurityScore(event.security_score);
+              setA11yScore(event.a11y_score);
+              setScreenshotUrl(event.screenshot_url || null);
+              setDone(true);
+              setFailed(false);
+            }
             setRunning(false);
             es.close();
           }
@@ -203,6 +250,7 @@ export default function AuditLensDashboard() {
 
       es.onerror = () => {
         setError("Connection to audit stream interrupted. Please try again.");
+        setFailed(true);
         setRunning(false);
         es.close();
       };
@@ -210,6 +258,7 @@ export default function AuditLensDashboard() {
       setError(
         err instanceof Error ? err.message : "Could not connect to audit server"
       );
+      setFailed(true);
       setRunning(false);
     }
   };
@@ -264,6 +313,36 @@ export default function AuditLensDashboard() {
     a.click();
     URL.revokeObjectURL(href);
   };
+
+  const trimmedKey = customApiKey.trim();
+  const hasCustomKey = trimmedKey.length > 0;
+  const looksLikeOpenAI = trimmedKey.startsWith("sk-");
+  const looksLikeGemini = trimmedKey.startsWith("AIza");
+  const keyFormatHint = !hasCustomKey
+    ? null
+    : llmProvider === "gemini" && looksLikeOpenAI
+      ? {
+          tone: "amber" as const,
+          text: "This looks like an OpenAI key.",
+          switchTo: "openai" as const,
+        }
+      : llmProvider === "openai" && looksLikeGemini
+        ? {
+            tone: "amber" as const,
+            text: "This looks like a Gemini key.",
+            switchTo: "gemini" as const,
+          }
+        : trimmedKey.length < 16
+          ? {
+              tone: "amber" as const,
+              text: "Key looks unusually short — double-check before running.",
+              switchTo: null,
+            }
+          : {
+              tone: "emerald" as const,
+              text: `${llmProvider === "gemini" ? "Gemini" : "OpenAI"} key ready for next audit`,
+              switchTo: null,
+            };
 
   const filteredIssues =
     categoryFilter === "all"
@@ -321,7 +400,9 @@ export default function AuditLensDashboard() {
             <div className="relative flex-1">
               <Globe className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
               <input
-                type="url"
+                ref={urlInputRef}
+                type="text"
+                inputMode="url"
                 required
                 value={url}
                 onChange={(e) => setUrl(e.target.value)}
@@ -365,51 +446,170 @@ export default function AuditLensDashboard() {
             </div>
             <button
               type="button"
+              aria-expanded={showKeyInput}
               onClick={() => setShowKeyInput((v) => !v)}
-              className="inline-flex items-center gap-1.5 text-zinc-400 hover:text-zinc-200 transition cursor-pointer"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition cursor-pointer ${
+                hasCustomKey
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/15"
+                  : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200 hover:border-zinc-700"
+              }`}
             >
               <KeyRound className="w-3.5 h-3.5" />
-              {geminiApiKey.trim()
-                ? "Custom Gemini Key Added"
-                : "Use Custom Gemini API Key"}
+              {hasCustomKey
+                ? `BYOK Active (${llmProvider === "gemini" ? "Gemini" : "OpenAI"})`
+                : "API Key (Gemini / OpenAI)"}
+              {showKeyInput ? (
+                <ChevronUp className="w-3.5 h-3.5 opacity-70" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5 opacity-70" />
+              )}
             </button>
           </div>
 
           {showKeyInput && (
-            <div className="mt-3 flex flex-col sm:flex-row sm:items-center gap-2">
-              <input
-                type="password"
-                value={geminiApiKey}
-                onChange={(e) => setGeminiApiKey(e.target.value)}
-                placeholder="Optional: AIza... (sent only for this audit, never stored)"
-                className="flex-1 h-9 px-3 rounded-lg bg-zinc-950 border border-zinc-800 text-xs focus:outline-none focus:border-emerald-500/60 transition"
-              />
-              {geminiApiKey && (
-                <button
-                  type="button"
-                  onClick={() => setGeminiApiKey("")}
-                  className="h-9 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs text-zinc-400 transition cursor-pointer"
-                >
-                  Clear
-                </button>
-              )}
+            <div className="mt-3 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5 space-y-2.5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-medium text-zinc-200">
+                    Bring Your Own AI Key
+                  </div>
+                  <p className="text-[11px] text-zinc-500">
+                    Enables Vision UI screenshot checks and AI-tailored code patches.
+                  </p>
+                </div>
+                <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900/80 p-0.5 self-start sm:self-auto">
+                  {(["gemini", "openai"] as const).map((provider) => (
+                    <button
+                      key={provider}
+                      type="button"
+                      disabled={running}
+                      onClick={() => setLlmProvider(provider)}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition cursor-pointer disabled:opacity-60 ${
+                        llmProvider === provider
+                          ? "bg-zinc-800 text-zinc-100 shadow-sm"
+                          : "text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      {provider === "gemini" ? "Gemini" : "OpenAI"}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <div className="relative flex-1">
+                  <input
+                    type={revealKey ? "text" : "password"}
+                    autoComplete="off"
+                    spellCheck={false}
+                    disabled={running}
+                    value={customApiKey}
+                    onChange={(e) => setCustomApiKey(e.target.value)}
+                    placeholder={
+                      llmProvider === "gemini"
+                        ? "AIza... (optional Gemini API key)"
+                        : "sk-... (optional OpenAI API key)"
+                    }
+                    className="w-full h-9 pl-3 pr-9 rounded-lg bg-zinc-950 border border-zinc-800 text-xs font-mono text-zinc-200 placeholder:font-sans placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500/60 disabled:opacity-60 transition"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setRevealKey((v) => !v)}
+                    aria-label={revealKey ? "Hide API key" : "Show API key"}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-300 transition cursor-pointer"
+                  >
+                    {revealKey ? (
+                      <EyeOff className="w-3.5 h-3.5" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
+                {customApiKey && (
+                  <button
+                    type="button"
+                    disabled={running}
+                    onClick={() => {
+                      setCustomApiKey("");
+                      setRevealKey(false);
+                    }}
+                    className="h-9 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs text-zinc-400 hover:text-zinc-200 disabled:opacity-60 transition cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]">
+                <div className="flex items-center gap-1.5 text-zinc-500">
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-500/80 shrink-0" />
+                  <span>
+                    Kept only in tab memory and sent per audit — never saved to any database.
+                  </span>
+                </div>
+                {keyFormatHint && (
+                  <div
+                    className={`flex items-center gap-2 shrink-0 ${
+                      keyFormatHint.tone === "emerald"
+                        ? "text-emerald-400"
+                        : "text-amber-400"
+                    }`}
+                  >
+                    <span>{keyFormatHint.text}</span>
+                    {keyFormatHint.switchTo && (
+                      <button
+                        type="button"
+                        disabled={running}
+                        onClick={() => setLlmProvider(keyFormatHint.switchTo!)}
+                        className="underline hover:text-amber-300 cursor-pointer"
+                      >
+                        Switch to {keyFormatHint.switchTo === "openai" ? "OpenAI" : "Gemini"}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
           {error && (
-            <div className="mt-4 flex items-center justify-between gap-3 text-xs text-red-400 bg-red-500/10 border border-red-500/20 rounded-xl px-3.5 py-2.5">
-              <div className="flex items-center gap-2">
-                <AlertTriangle className="w-4 h-4 shrink-0" />
-                <span>{error}</span>
+            <div
+              role="alert"
+              className="mt-4 rounded-xl border border-red-500/30 bg-red-500/10 p-4 space-y-3"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5 text-red-300">
+                  <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0 text-red-400" />
+                  <div className="space-y-1">
+                    <div className="text-sm font-semibold text-red-200">
+                      {failed ? "Audit Failed" : "Could Not Start Audit"}
+                    </div>
+                    <p className="text-xs text-red-300/90 leading-relaxed">
+                      {error}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resetState();
+                      urlInputRef.current?.focus();
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs text-zinc-200 transition cursor-pointer"
+                  >
+                    Edit URL
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => startAudit()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-500/20 hover:bg-red-500/30 border border-red-500/30 text-xs font-medium text-red-200 transition cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Retry Audit
+                  </button>
+                </div>
               </div>
-              <button
-                type="button"
-                onClick={() => startAudit()}
-                className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-red-500/15 hover:bg-red-500/25 text-red-300 transition cursor-pointer"
-              >
-                <RotateCcw className="w-3 h-3" />
-                Retry
-              </button>
             </div>
           )}
         </section>
@@ -421,13 +621,16 @@ export default function AuditLensDashboard() {
               const meta = AGENT_META[role];
               const Icon = meta.icon;
               const isActive = activeAgents[role];
+              const isFailedRole = failed && isActive;
               return (
                 <div
                   key={role}
                   className={`rounded-xl border p-3.5 transition ${
-                    isActive
-                      ? meta.color
-                      : "border-zinc-800 bg-zinc-900/30 text-zinc-500"
+                    isFailedRole
+                      ? "border-red-500/30 bg-red-500/10 text-red-400"
+                      : isActive
+                        ? meta.color
+                        : "border-zinc-800 bg-zinc-900/30 text-zinc-500"
                   }`}
                 >
                   <div className="flex items-center justify-between">
@@ -435,12 +638,15 @@ export default function AuditLensDashboard() {
                     {isActive && running && (
                       <span className="h-1.5 w-1.5 rounded-full bg-current animate-pulse" />
                     )}
-                    {isActive && done && <Check className="w-3.5 h-3.5" />}
+                    {isActive && done && !failed && <Check className="w-3.5 h-3.5" />}
+                    {isFailedRole && <XCircle className="w-3.5 h-3.5 text-red-400" />}
                   </div>
                   <div className="mt-2.5 font-medium text-sm text-zinc-100">
                     {meta.label}
                   </div>
-                  <div className="text-[11px] opacity-80">{meta.desc}</div>
+                  <div className="text-[11px] opacity-80">
+                    {isFailedRole ? "Stopped on error" : meta.desc}
+                  </div>
                 </div>
               );
             })}
@@ -457,8 +663,10 @@ export default function AuditLensDashboard() {
                   securityScore
                 )}`}
               >
-                {securityScore !== null ? securityScore : "--"}
-                <span className="text-xs font-normal text-zinc-500">/100</span>
+                {failed ? "N/A" : securityScore !== null ? securityScore : "--"}
+                {!failed && (
+                  <span className="text-xs font-normal text-zinc-500">/100</span>
+                )}
               </div>
             </div>
             <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-3.5 flex flex-col justify-between">
@@ -471,8 +679,10 @@ export default function AuditLensDashboard() {
                   a11yScore
                 )}`}
               >
-                {a11yScore !== null ? a11yScore : "--"}
-                <span className="text-xs font-normal text-zinc-500">/100</span>
+                {failed ? "N/A" : a11yScore !== null ? a11yScore : "--"}
+                {!failed && (
+                  <span className="text-xs font-normal text-zinc-500">/100</span>
+                )}
               </div>
             </div>
           </div>

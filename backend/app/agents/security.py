@@ -330,12 +330,129 @@ class SecurityAgent:
 
         return findings
 
+    _CSRF_COOKIE_RE = re.compile(r"(?:csrf|xsrf)", re.I)
+    _SENSITIVE_COOKIE_RE = re.compile(
+        r"(?:sess|session|auth|token|jwt|sid|refresh|access|credential|passwd|secret|user_?id|account)",
+        re.I,
+    )
+    _CLIENT_PREF_COOKIE_RE = re.compile(
+        r"(?:^(?:theme|lang|language|locale|consent|cookieconsent|tz|timezone|mode|sidebar|currency|region)$|"
+        r"^(?:_ga|_gid|_gat|welcomebanner|continuecode))",
+        re.I,
+    )
+
+    def _classify_cookie(self, cookie_name: str) -> str:
+        """Classify cookie purpose as 'csrf', 'sensitive', 'client_pref', or 'general'."""
+        if self._CSRF_COOKIE_RE.search(cookie_name):
+            return "csrf"
+        if self._SENSITIVE_COOKIE_RE.search(cookie_name):
+            return "sensitive"
+        if self._CLIENT_PREF_COOKIE_RE.search(cookie_name):
+            return "client_pref"
+        return "general"
+
+    def _build_cookie_finding(
+        self,
+        *,
+        cookie_name: str,
+        redacted_val: str,
+        existing_attrs: list[str],
+        has_httponly: bool,
+        has_secure: bool,
+        has_samesite: bool,
+        samesite_none_insecure: bool,
+        page_url: str,
+    ) -> RawFinding | None:
+        is_https = page_url.startswith("https://")
+        purpose = self._classify_cookie(cookie_name)
+
+        missing: list[str] = []
+        if purpose == "sensitive" and not has_httponly:
+            missing.append("HttpOnly")
+        if is_https and not has_secure:
+            missing.append("Secure")
+        if not has_samesite or samesite_none_insecure:
+            missing.append("SameSite=Lax" if samesite_none_insecure else "SameSite")
+
+        if purpose == "general" and not has_httponly and not missing:
+            # Only flag HttpOnly on general cookies as a low-severity verification item
+            missing.append("HttpOnly (verify if JS access needed)")
+
+        if not missing:
+            return None
+
+        recommended_attrs = list(existing_attrs)
+        if purpose == "sensitive":
+            desired = ("HttpOnly", "Secure", "SameSite=Lax")
+        else:
+            desired = ("Secure", "SameSite=Lax")
+
+        for flag in desired:
+            key = flag.split("=")[0].lower()
+            if not any(a.lower().startswith(key) for a in recommended_attrs):
+                recommended_attrs.append(flag)
+            elif key == "samesite" and samesite_none_insecure:
+                recommended_attrs = [
+                    flag if a.lower().startswith("samesite") else a
+                    for a in recommended_attrs
+                ]
+
+        before_str = f"Set-Cookie: {cookie_name}={redacted_val}" + (
+            f"; {'; '.join(existing_attrs)}" if existing_attrs else ""
+        )
+        after_str = f"Set-Cookie: {cookie_name}={redacted_val}; " + "; ".join(recommended_attrs)
+
+        if purpose == "sensitive":
+            severity: Severity = "high" if (not has_httponly or (is_https and not has_secure)) else "medium"
+            description = (
+                f"Session/auth cookie `{cookie_name}` is missing security flags ({', '.join(missing)}), "
+                "increasing exposure to XSS token theft, CSRF, or unencrypted interception."
+            )
+        elif purpose == "csrf":
+            severity = "medium" if (is_https and not has_secure) else "low"
+            description = (
+                f"CSRF token cookie `{cookie_name}` is missing {', '.join(missing)}. "
+                "Note: `HttpOnly` is intentionally omitted when frontend JavaScript reads this cookie for double-submit CSRF headers, "
+                "but `Secure` and `SameSite` should still be set."
+            )
+        elif purpose == "client_pref":
+            severity = "low"
+            description = (
+                f"Client preference/analytics cookie `{cookie_name}` is missing {', '.join(missing)}. "
+                "JavaScript access is expected for non-sensitive UI/analytics state, so `HttpOnly` is not required; "
+                "add `Secure` and `SameSite` to protect transport and cross-site behavior."
+            )
+        else:
+            severity = "medium" if (is_https and not has_secure) else "low"
+            extra_note = (
+                " Verify whether JavaScript access to this cookie is intentional; if not, add `HttpOnly` as well."
+                if not has_httponly
+                else ""
+            )
+            description = (
+                f"Cookie `{cookie_name}` is missing {', '.join(missing)}.{extra_note}"
+            )
+            if not has_httponly and "HttpOnly" not in " ".join(recommended_attrs):
+                after_str += "\n// Add '; HttpOnly' if this cookie does not need to be read by client-side JavaScript"
+
+        return RawFinding(
+            rule_id=f"sec-cookie-{cookie_name.lower()}",
+            category="security",
+            severity=severity,
+            title=f"Cookie '{cookie_name}' Missing {', '.join(missing)} Attribute(s)",
+            description=description,
+            element=before_str,
+            before_code=before_str,
+            after_code=after_str,
+            page_url=page_url,
+            source="cookies",
+        )
+
     def _check_cookies(self, pages: list[CrawledPage]) -> list[RawFinding]:
         findings: list[RawFinding] = []
         seen_cookies: set[str] = set()
 
         for page in pages:
-            is_https = page.final_url.startswith("https://")
             # 1) Inspect raw Set-Cookie headers
             for raw_cookie in page.set_cookie_headers:
                 parts = [p.strip() for p in raw_cookie.split(";") if p.strip()]
@@ -350,92 +467,55 @@ class SecurityAgent:
                 attrs_lower = {p.lower() for p in parts[1:]}
                 has_httponly = "httponly" in attrs_lower
                 has_secure = "secure" in attrs_lower
-                has_samesite = any(a.startswith("samesite=") for a in attrs_lower)
-
-                missing: list[str] = []
-                if not has_httponly:
-                    missing.append("HttpOnly")
-                if is_https and not has_secure:
-                    missing.append("Secure")
-                if not has_samesite:
-                    missing.append("SameSite")
-
-                if not missing:
-                    continue
-
-                is_sensitive_name = bool(
-                    re.search(r"(sess|auth|token|jwt|sid|csrf|id)", cookie_name, re.I)
-                )
-                severity: Severity = (
-                    "high" if (not has_httponly and is_sensitive_name) or (not has_httponly and not has_secure) else "medium"
-                )
+                samesite_vals = [a for a in attrs_lower if a.startswith("samesite=")]
+                has_samesite = bool(samesite_vals)
+                samesite_none_insecure = any(a == "samesite=none" for a in samesite_vals) and not has_secure
                 redacted_val = _mask_secret(raw_val) if len(raw_val) > 12 else raw_val
-                before_str = f"Set-Cookie: {cookie_name}={redacted_val}" + (
-                    f"; {'; '.join(parts[1:])}" if len(parts) > 1 else ""
-                )
-                recommended_attrs = list(parts[1:])
-                for flag in ("HttpOnly", "Secure", "SameSite=Lax"):
-                    key = flag.split("=")[0].lower()
-                    if not any(a.lower().startswith(key) for a in recommended_attrs):
-                        recommended_attrs.append(flag)
-                after_str = f"Set-Cookie: {cookie_name}={redacted_val}; " + "; ".join(recommended_attrs)
 
-                findings.append(
-                    RawFinding(
-                        rule_id=f"sec-cookie-{cookie_name.lower()}",
-                        category="security",
-                        severity=severity,
-                        title=f"Cookie '{cookie_name}' Missing {', '.join(missing)} Attribute(s)",
-                        description=(
-                            f"The cookie `{cookie_name}` is missing security flags ({', '.join(missing)}), "
-                            "increasing exposure to XSS cookie theft, CSRF, or network interception."
-                        ),
-                        element=before_str,
-                        before_code=before_str,
-                        after_code=after_str,
-                        page_url=page.final_url,
-                        source="cookies",
-                    )
+                finding = self._build_cookie_finding(
+                    cookie_name=cookie_name,
+                    redacted_val=redacted_val,
+                    existing_attrs=parts[1:],
+                    has_httponly=has_httponly,
+                    has_secure=has_secure,
+                    has_samesite=has_samesite,
+                    samesite_none_insecure=samesite_none_insecure,
+                    page_url=page.final_url,
                 )
+                if finding is not None:
+                    findings.append(finding)
 
             # 2) Inspect Playwright browser context cookies if Set-Cookie wasn't captured
             for cookie in page.cookies:
                 cookie_name = str(cookie.get("name", ""))
                 if not cookie_name or cookie_name in seen_cookies:
                     continue
-                missing = []
-                if not cookie.get("httpOnly"):
-                    missing.append("HttpOnly")
-                if is_https and not cookie.get("secure"):
-                    missing.append("Secure")
-                same_site = str(cookie.get("sameSite") or "None")
-                if same_site.lower() == "none" and not cookie.get("secure"):
-                    missing.append("SameSite=Lax")
-                if not missing:
-                    continue
-
                 seen_cookies.add(cookie_name)
-                before_str = (
-                    f"Set-Cookie: {cookie_name}=***; Path={cookie.get('path', '/')}; "
-                    f"SameSite={same_site}"
+
+                same_site = str(cookie.get("sameSite") or "").strip()
+                has_secure = bool(cookie.get("secure"))
+                has_samesite = bool(same_site)
+                samesite_none_insecure = same_site.lower() == "none" and not has_secure
+                existing_attrs = [f"Path={cookie.get('path', '/')}"]
+                if same_site:
+                    existing_attrs.append(f"SameSite={same_site}")
+                if has_secure:
+                    existing_attrs.append("Secure")
+                if cookie.get("httpOnly"):
+                    existing_attrs.append("HttpOnly")
+
+                finding = self._build_cookie_finding(
+                    cookie_name=cookie_name,
+                    redacted_val="***",
+                    existing_attrs=existing_attrs,
+                    has_httponly=bool(cookie.get("httpOnly")),
+                    has_secure=has_secure,
+                    has_samesite=has_samesite,
+                    samesite_none_insecure=samesite_none_insecure,
+                    page_url=page.final_url,
                 )
-                after_str = f"Set-Cookie: {cookie_name}=***; Path={cookie.get('path', '/')}; HttpOnly; Secure; SameSite=Lax"
-                findings.append(
-                    RawFinding(
-                        rule_id=f"sec-cookie-{cookie_name.lower()}",
-                        category="security",
-                        severity="high" if "HttpOnly" in missing else "medium",
-                        title=f"Cookie '{cookie_name}' Missing {', '.join(missing)} Flag(s)",
-                        description=(
-                            f"Browser cookie `{cookie_name}` lacks {', '.join(missing)}, leaving it exposed to client scripts or cross-site requests."
-                        ),
-                        element=before_str,
-                        before_code=before_str,
-                        after_code=after_str,
-                        page_url=page.final_url,
-                        source="cookies",
-                    )
-                )
+                if finding is not None:
+                    findings.append(finding)
 
         return findings
 

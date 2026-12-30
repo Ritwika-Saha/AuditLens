@@ -8,6 +8,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import ValidationError
 
 from app.config import get_settings
 from app.models import (
@@ -21,8 +22,8 @@ from app.orchestrator import AuditOrchestrator
 
 
 def create_app(orchestrator: AuditOrchestrator | None = None) -> FastAPI:
-    settings = get_settings()
-    orch = orchestrator or AuditOrchestrator(settings=settings)
+    orch = orchestrator or AuditOrchestrator(settings=get_settings())
+    settings = orch.settings
 
     app = FastAPI(
         title=settings.app_name,
@@ -67,8 +68,12 @@ def create_app(orchestrator: AuditOrchestrator | None = None) -> FastAPI:
             if not url:
                 raise HTTPException(status_code=404, detail="Audit job not found")
             base_url = (settings.public_base_url or str(request.base_url)).rstrip("/")
+            try:
+                audit_req = AuditRequest(url=url)
+            except ValidationError as exc:
+                raise HTTPException(status_code=422, detail=exc.errors()) from exc
             job = orch.create_and_start_job(
-                request=AuditRequest(url=url),
+                request=audit_req,
                 base_url=base_url,
                 job_id=job_id,
             )

@@ -85,3 +85,50 @@ async def test_security_agent_passes_hardened_headers_and_cookies() -> None:
 
     findings = await SecurityAgent().analyze(crawl)
     assert findings == []
+
+
+@pytest.mark.asyncio
+async def test_security_agent_evaluates_cookies_contextually() -> None:
+    page = CrawledPage(
+        url="https://app.example.test",
+        final_url="https://app.example.test",
+        status_code=200,
+        html="<html><body></body></html>",
+        headers={
+            "content-security-policy": "default-src 'self'; frame-ancestors 'none';",
+            "strict-transport-security": "max-age=31536000; includeSubDomains",
+            "x-content-type-options": "nosniff",
+            "referrer-policy": "strict-origin-when-cross-origin",
+            "permissions-policy": "camera=(), microphone=()",
+        },
+        set_cookie_headers=[
+            "XSRF-TOKEN=token123; Path=/",
+            "theme=dark; Path=/; Secure; SameSite=Lax",
+            "language=en; Path=/",
+            "auth_token=supersecrettoken12345; Path=/",
+        ],
+    )
+    crawl = CrawlResult(target_url=page.url, pages=[page])
+
+    findings = await SecurityAgent().analyze(crawl)
+    by_rule = {f.rule_id: f for f in findings}
+
+    # Client preference cookie with Secure + SameSite should NOT be flagged for missing HttpOnly
+    assert "sec-cookie-theme" not in by_rule
+
+    # Client preference cookie missing Secure on HTTPS is low severity and does not require HttpOnly
+    lang_finding = by_rule["sec-cookie-language"]
+    assert lang_finding.severity == "low"
+    assert "HttpOnly" not in lang_finding.title
+
+    # CSRF double-submit cookie does NOT require HttpOnly
+    xsrf_finding = by_rule["sec-cookie-xsrf-token"]
+    assert xsrf_finding.severity == "medium"
+    assert "HttpOnly" not in xsrf_finding.title
+    assert "HttpOnly" not in xsrf_finding.after_code
+
+    # Auth/session cookie MUST require HttpOnly, Secure, and SameSite at high severity
+    auth_finding = by_rule["sec-cookie-auth_token"]
+    assert auth_finding.severity == "high"
+    assert "HttpOnly" in auth_finding.title
+    assert "HttpOnly" in auth_finding.after_code

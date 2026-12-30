@@ -36,6 +36,7 @@ class LLMClient:
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
+        self.last_error: str | None = None
 
     @property
     def provider(self) -> str:
@@ -54,6 +55,7 @@ class LLMClient:
         temperature: float = 0.2,
     ) -> Any | None:
         """Generate structured JSON from the configured LLM, or return None on fallback."""
+        self.last_error = None
         provider = self.provider
         if provider == "none":
             return None
@@ -75,7 +77,13 @@ class LLMClient:
                     image_mime_type=image_mime_type,
                     temperature=temperature,
                 )
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code if exc.response is not None else "HTTP error"
+            self.last_error = f"{provider} API returned {status_code}"
+            logger.warning("LLM call (%s) failed (%s), using deterministic fallback", provider, status_code)
+            return None
         except Exception as exc:  # noqa: BLE001
+            self.last_error = str(exc)
             logger.warning("LLM call (%s) failed, using deterministic fallback: %s", provider, exc)
             return None
         return None
@@ -91,8 +99,12 @@ class LLMClient:
         model = self.settings.gemini_model
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{model}:generateContent?key={self.settings.gemini_api_key}"
+            f"{model}:generateContent"
         )
+        headers = {
+            "x-goog-api-key": self.settings.gemini_api_key,
+            "Content-Type": "application/json",
+        }
 
         parts: list[dict[str, Any]] = [{"text": user_prompt}]
         if image_bytes:
@@ -115,7 +127,7 @@ class LLMClient:
         }
 
         async with httpx.AsyncClient(timeout=self.settings.llm_timeout_seconds) as client:
-            resp = await client.post(url, json=payload)
+            resp = await client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
 

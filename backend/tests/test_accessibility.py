@@ -77,3 +77,54 @@ async def test_accessibility_agent_maps_axe_dom_and_vision(tmp_path: Path) -> No
     assert "a11y-label" in rule_ids
     assert "a11y-button-name" in rule_ids
     assert "a11y-vision-1" in rule_ids
+
+
+@pytest.mark.asyncio
+async def test_accessibility_agent_produces_actionable_fixes() -> None:
+    page = CrawledPage(
+        url="https://example.test",
+        final_url="https://example.test",
+        html="<html lang='en'><body><div>No main</div></body></html>",
+        axe_results={
+            "violations": [
+                {
+                    "id": "landmark-one-main",
+                    "impact": "moderate",
+                    "help": "Document should have one main landmark",
+                    "description": "Ensures the document has a main landmark.",
+                    "nodes": [{"html": "<html lang=\"en\">", "target": ["html"]}],
+                },
+                {
+                    "id": "aria-dialog-name",
+                    "impact": "serious",
+                    "help": "ARIA dialog and alertdialog nodes should have an accessible name",
+                    "description": "Ensures every ARIA dialog has an accessible name.",
+                    "nodes": [{"html": '<div role="dialog" class="modal"></div>', "target": [".modal"]}],
+                },
+                {
+                    "id": "label-content-name-mismatch",
+                    "impact": "serious",
+                    "help": "Elements must have their visible text as part of their accessible name",
+                    "description": "Ensures visible text is included in accessible name.",
+                    "nodes": [
+                        {
+                            "html": '<button aria-label="Close panel">Dismiss</button>',
+                            "target": ["button"],
+                        }
+                    ],
+                },
+            ]
+        },
+    )
+    crawl = CrawlResult(target_url=page.url, pages=[page])
+    findings = await AccessibilityAgent(llm=None).analyze(crawl, include_vision=False)
+    by_rule = {f.rule_id: f for f in findings}
+
+    assert "<main" in by_rule["a11y-landmark-one-main"].after_code
+    assert not by_rule["a11y-landmark-one-main"].after_code.strip().startswith("<!-- Fix:")
+
+    dialog_after = by_rule["a11y-aria-dialog-name"].after_code
+    assert "aria-labelledby" in dialog_after or "aria-label" in dialog_after
+
+    mismatch_after = by_rule["a11y-label-content-name-mismatch"].after_code
+    assert 'aria-label="Dismiss"' in mismatch_after
