@@ -51,3 +51,20 @@ NEXT_PUBLIC_API_URL=http://localhost:8000
 cd backend
 .venv/bin/pytest -v
 ```
+
+## Deploying to Render
+
+Playwright stores browsers in `~/.cache/ms-playwright` (`/opt/render/.cache/ms-playwright`) by default, which Render does **not** persist from the build stage to runtime. Use one of these two setups:
+
+### Option 1: Docker Runtime (Recommended)
+Uses [`backend/Dockerfile`](./Dockerfile), which installs Chromium and all required OS dependencies (`playwright install --with-deps chromium`) into `/ms-playwright`.
+- **Root Directory:** `backend`
+- **Language / Runtime:** `Docker`
+- **Environment Variables:** `CORS_ORIGINS=https://auditlens-ecru.vercel.app,https://auditlens-ritwika.vercel.app`
+
+### Option 2: Native Python Runtime
+- **Environment Variables:**
+  - `PLAYWRIGHT_BROWSERS_PATH=0` (stores Chromium inside the persisted `.venv` instead of `/opt/render/.cache`)
+  - `CORS_ORIGINS=https://auditlens-ecru.vercel.app,https://auditlens-ritwika.vercel.app`
+- **Build Command:** `pip install -r requirements.txt && playwright install chromium`
+- **Start Command:** `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
