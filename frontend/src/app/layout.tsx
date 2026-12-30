@@ -16,6 +16,11 @@ export const metadata: Metadata = {
   title: "AuditLens — Multi-Agent Security & Accessibility Auditor",
   description:
     "Autonomous multi-agent web auditor that crawls any live URL, finds security and WCAG accessibility bugs, and outputs ready-to-apply code fixes.",
+  icons: {
+    icon: "/logo.png",
+    shortcut: "/logo.png",
+    apple: "/logo.png",
+  },
 };
 
 export default function RootLayout({
